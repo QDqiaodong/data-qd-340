@@ -1,8 +1,10 @@
 """A local ordered-run store with atomic manifest replacement."""
 
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 import fcntl
 from hashlib import sha256
+import hmac
 import json
 import os
 from pathlib import Path
@@ -30,6 +32,17 @@ MOVE_LOCK_FILE = "move.lock"
 MOVE_STATE_FILE = "move.json"
 MOVE_JOURNAL_FILE = "move-journal.jsonl"
 
+# Page-sealed segments (Store.seal / Store.read_local / Store.repair_pages).
+SEAL_DIR = "seal"
+SEAL_DIRECTORY_VERSION = 1
+PAGE_MAX_BYTES = 64 * 1024
+MAX_SEAL_PAGES = 128
+REPAIR_MAX_PAGES = 4
+REPAIR_IO_FACTOR = 6
+REPAIR_IO_SLACK = 512 * 1024
+SEAL_TEMP_PREFIX = ".seal-stage-"
+REPAIR_SESSION_PREFIX = ".repair-"
+
 
 class CorruptRun(IOError):
     pass
@@ -40,6 +53,11 @@ class Store:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.manifest = self.directory / "manifest.json"
+        # Observability counters for the most recent repair_pages call
+        # (internal byte accounting; the protocol itself is bounded by the
+        # REPAIR_IO_FACTOR / REPAIR_IO_SLACK contract).
+        self.last_repair_io = None
+        self.last_repair_candidate_bytes = 0
         with self._locked():
             if not self.manifest.exists():
                 self._publish([])
@@ -552,9 +570,734 @@ class Store:
             reclaimed = 0
             for candidate in candidates:
                 if candidate.name not in active:
-                    reclaimed += candidate.stat().st_size
-                    candidate.unlink()
+                    try:
+                        reclaimed += candidate.stat().st_size
+                    except OSError:
+                        pass
+                    candidate.unlink(missing_ok=True)
+            # Page directories and repair staging belong to individual run
+            # files.  Keep the catalog of every still-active sealed run;
+            # everything else under seal/ is retired page data or an
+            # interrupted repair session and may be removed.
+            seal_dir = self._seal_dir()
+            if seal_dir.is_dir():
+                for artifact in list(seal_dir.iterdir()):
+                    if not artifact.is_file():
+                        continue
+                    name = artifact.name
+                    keep = False
+                    if name.startswith("run-") and name.endswith(".json"):
+                        run_name = name[: -len(".json")]
+                        keep = run_name in active
+                    if not keep:
+                        try:
+                            reclaimed += artifact.stat().st_size
+                        except OSError:
+                            pass
+                        artifact.unlink(missing_ok=True)
+                try:
+                    seal_dir.rmdir()
+                except OSError:
+                    pass
             return reclaimed
+
+    # ------------------------------------------------------------------
+    # Page-sealed segments: seal / read_local / repair_pages
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _valid_run_name(name):
+        return (
+            type(name) is str
+            and name.startswith("run-")
+            and "/" not in name
+            and "\x00" not in name
+            and name not in {".", ".."}
+            and len(name.encode("utf-8")) <= 255
+        )
+
+    def _seal_dir(self):
+        return self.directory / SEAL_DIR
+
+    def _seal_catalog_path(self, file):
+        return self._seal_dir() / f"{file}.json"
+
+    @staticmethod
+    def _catalog_canonical(body):
+        return json.dumps(
+            body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+
+    def _write_seal_catalog(self, run, pages):
+        body = {
+            "version": SEAL_DIRECTORY_VERSION,
+            "file": run["file"],
+            "segment_sha256": run["sha256"],
+            "segment_bytes": run["bytes"],
+            "pages": pages,
+        }
+        directory_digest = sha256(self._catalog_canonical(body)).hexdigest()
+        envelope = dict(body)
+        envelope["dir_sha256"] = directory_digest
+        data = json.dumps(
+            envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8") + b"\n"
+        seal_dir = self._seal_dir()
+        seal_dir.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            prefix=SEAL_TEMP_PREFIX, dir=seal_dir, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            try:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+                os.replace(temporary, self._seal_catalog_path(run["file"]))
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+
+    def _load_seal_catalog(self, run):
+        """Load and fully validate a page directory against the current manifest.
+
+        Any structural, binding or self-checksum problem raises
+        :class:`CorruptRun`; a missing catalog is a corrupted/unusable
+        directory for repair and sealed reads.
+        """
+        path = self._seal_catalog_path(run["file"])
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise CorruptRun(f"{run['file']}:page-directory") from exc
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CorruptRun(f"{run['file']}:page-directory") from exc
+        if not isinstance(envelope, dict):
+            raise CorruptRun(f"{run['file']}:page-directory")
+        try:
+            stored_digest = envelope.get("dir_sha256")
+            body = {key: value for key, value in envelope.items()
+                    if key != "dir_sha256"}
+            expected_digest = sha256(self._catalog_canonical(body)).hexdigest()
+            if (
+                type(stored_digest) is not str
+                or not hmac.compare_digest(stored_digest, expected_digest)
+            ):
+                raise ValueError("page directory checksum mismatch")
+            if envelope.get("version") != SEAL_DIRECTORY_VERSION:
+                raise ValueError("unsupported page directory version")
+            if envelope.get("file") != run["file"]:
+                raise ValueError("page directory file binding mismatch")
+            if envelope.get("segment_sha256") != run["sha256"]:
+                raise ValueError("page directory manifest digest binding mismatch")
+            if envelope.get("segment_bytes") != run["bytes"]:
+                raise ValueError("page directory size binding mismatch")
+            pages = envelope.get("pages")
+            if type(pages) is not list or not (1 <= len(pages) <= MAX_SEAL_PAGES):
+                raise ValueError("invalid page count")
+            covered = 0
+            for page in pages:
+                if not isinstance(page, dict):
+                    raise ValueError("invalid page entry")
+                offset = page["offset"]
+                length = page["length"]
+                page_digest = page["sha256"]
+                first_key = page["first_key"]
+                last_key = page["last_key"]
+                if type(offset) is not int or isinstance(offset, bool) or offset != covered:
+                    raise ValueError("page offsets are not contiguous")
+                if (
+                    type(length) is not int or isinstance(length, bool)
+                    or not 1 <= length <= PAGE_MAX_BYTES
+                ):
+                    raise ValueError("invalid page length")
+                if covered + length > run["bytes"]:
+                    raise ValueError("page extends past segment end")
+                if type(page_digest) is not str or len(page_digest) != 64:
+                    raise ValueError("invalid page checksum")
+                bytes.fromhex(page_digest)
+                if type(first_key) is not str or type(last_key) is not str:
+                    raise ValueError("invalid page keys")
+                if (
+                    len(first_key.encode("utf-8")) > PARTITION_KEY_MAX_BYTES
+                    or len(last_key.encode("utf-8")) > PARTITION_KEY_MAX_BYTES
+                ):
+                    raise ValueError("sealed page key exceeds 128 UTF-8 bytes")
+                if first_key > last_key:
+                    raise ValueError("page key span is reversed")
+                covered += length
+            if covered != run["bytes"]:
+                raise ValueError("pages do not cover the whole segment")
+        except CorruptRun:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CorruptRun(f"{run['file']}:page-directory") from exc
+        return envelope
+
+    @staticmethod
+    def _catalog_listing(catalog):
+        pages = sorted(catalog["pages"], key=lambda page: page["offset"])
+        return [
+            (page["offset"], page["length"], page["first_key"], page["last_key"])
+            for page in pages
+        ]
+
+    def _build_seal_pages(self, run):
+        """Slice the validated segment bytes at JSON line boundaries."""
+        path = self.directory / run["file"]
+        pages = []
+        current = None
+        offset = 0
+        whole_digest = sha256()
+
+        def new_page(start):
+            return {
+                "offset": start,
+                "length": 0,
+                "digest": sha256(),
+                "first_key": None,
+                "last_key": None,
+            }
+
+        def finish_page(page):
+            return {
+                "offset": page["offset"],
+                "length": page["length"],
+                "sha256": page["digest"].hexdigest(),
+                "first_key": page["first_key"],
+                "last_key": page["last_key"],
+            }
+
+        try:
+            with path.open("rb") as handle:
+                for line in handle:
+                    line_length = len(line)
+                    record = json.loads(line)
+                    if not (
+                        isinstance(record, list)
+                        and len(record) == 2
+                        and isinstance(record[0], str)
+                    ):
+                        raise ValueError("sealed segments must contain point records only")
+                    key = record[0]
+                    if current is None:
+                        current = new_page(offset)
+                    if (
+                        current["length"] > 0
+                        and current["length"] + line_length > PAGE_MAX_BYTES
+                    ):
+                        pages.append(finish_page(current))
+                        current = new_page(offset)
+                    if line_length > PAGE_MAX_BYTES:
+                        raise ValueError(
+                            "a JSON line exceeds the 64 KiB page boundary limit"
+                        )
+                    current["digest"].update(line)
+                    whole_digest.update(line)
+                    current["length"] += line_length
+                    if current["first_key"] is None:
+                        current["first_key"] = key
+                    current["last_key"] = key
+                    offset += line_length
+            if current is not None and current["length"]:
+                pages.append(finish_page(current))
+        except CorruptRun:
+            raise
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CorruptRun(run["file"]) from exc
+
+        if not pages:
+            raise ValueError("segment contains no point records")
+        if len(pages) > MAX_SEAL_PAGES:
+            raise ValueError(
+                f"segment requires {len(pages)} pages, limit is {MAX_SEAL_PAGES}"
+            )
+        if offset != run["bytes"] or whole_digest.hexdigest() != run["sha256"]:
+            raise CorruptRun(run["file"])
+        return pages
+
+    def seal(self, file):
+        """Register an active, non-empty pure-point run as verifiable pages.
+
+        The segment is fully validated against the current manifest first.
+        Pages are contiguous byte slices cut at JSON line boundaries, at
+        most 64 KiB each and at most 128 pages.  Returns the offset-sorted
+        ``(offset, length, first_key, last_key)`` list.  Sealing an already
+        sealed file returns the persisted directory without re-slicing the
+        (possibly damaged) segment bytes.
+        """
+        if not self._valid_run_name(file):
+            raise ValueError("seal requires a valid active run file name")
+        with self._locked():
+            runs = self._runs()
+            normalized = self._with_generations(runs)
+            run = next(
+                (entry for entry in normalized if entry["file"] == file), None
+            )
+            if run is None:
+                raise ValueError(f"run file {file!r} is not an active segment")
+
+            if self._seal_catalog_path(file).exists():
+                catalog = self._load_seal_catalog(run)
+                return self._catalog_listing(catalog)
+
+            # Complete validation per the trusted current manifest.
+            _points, ranges = self._load_segment(run)
+            if ranges or run.get("kind") == "range" or not _points:
+                raise ValueError(
+                    "only active, non-empty pure point-record segments can be sealed"
+                )
+            for key, _value in _points:
+                if len(key.encode("utf-8")) > PARTITION_KEY_MAX_BYTES:
+                    raise ValueError(
+                        "sealed segment keys must be at most "
+                        f"{PARTITION_KEY_MAX_BYTES} UTF-8 bytes"
+                    )
+
+            pages = self._build_seal_pages(run)
+            self._write_seal_catalog(run, pages)
+            # Record the sealed state in the trusted manifest so that a lost
+            # or damaged page directory is distinguishable from a segment
+            # that was never sealed (and so survives later manifest rewrites,
+            # which carry run entries forward as copies).
+            run["sealed"] = True
+            self._publish(normalized)
+            catalog = self._load_seal_catalog(run)
+            return self._catalog_listing(catalog)
+
+    @staticmethod
+    def _pread_exact(fd, length, offset, what, meter=None):
+        chunks = []
+        remaining = length
+        position = offset
+        transferred = 0
+        while remaining > 0:
+            chunk = os.pread(fd, remaining, position)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            count = len(chunk)
+            remaining -= count
+            position += count
+            transferred += count
+        data = b"".join(chunks)
+        if len(data) != length:
+            raise CorruptRun(f"{what}: short read at offset {offset}")
+        if meter is not None:
+            meter["read"] += transferred
+        return data
+
+    @staticmethod
+    def _pwrite_all(fd, data, offset, meter=None):
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            count = os.pwrite(fd, view[written:], offset + written)
+            if not count:
+                raise OSError("short pwrite")
+            written += count
+        if meter is not None:
+            meter["write"] += written
+        return written
+
+    @staticmethod
+    def _parse_page_records(data):
+        points = []
+        first_key = None
+        last_key = None
+        previous_key = None
+        for line in data.split(b"\n"):
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise CorruptRun("sealed page contains invalid JSON line") from exc
+            if isinstance(record, dict):
+                raise CorruptRun("sealed page contains a range record")
+            if not (isinstance(record, list) and len(record) == 2):
+                raise CorruptRun("sealed page contains an unrecognized record")
+            key, encoded_value = record
+            if not isinstance(key, str):
+                raise CorruptRun("sealed page key must be a string")
+            if previous_key is not None and key <= previous_key:
+                raise CorruptRun("sealed page keys are not strictly increasing")
+            previous_key = key
+            if encoded_value is None:
+                value = None
+            elif isinstance(encoded_value, str):
+                try:
+                    value = bytes.fromhex(encoded_value)
+                except ValueError as exc:
+                    raise CorruptRun("sealed page value is not hex") from exc
+            else:
+                raise CorruptRun("sealed page value has an invalid encoding")
+            points.append((key, value))
+            if first_key is None:
+                first_key = key
+            last_key = key
+        if first_key is None:
+            raise CorruptRun("sealed page is empty")
+        return points, first_key, last_key
+
+    def _read_sealed_pages(self, run, catalog, lo, hi, meter=None):
+        path = self.directory / run["file"]
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise CorruptRun(run["file"]) from exc
+        if size != run["bytes"]:
+            raise CorruptRun(f"{run['file']}: file size mismatch")
+
+        # Closed page span [first_key, last_key] intersects [lo, hi) iff
+        # first_key < hi and last_key >= lo.  Boundary-adjacent pages may be
+        # read and filtered exactly; no page containing an in-range key is
+        # ever skipped.
+        selected = [
+            page
+            for page in catalog["pages"]
+            if page["first_key"] < hi and page["last_key"] >= lo
+        ]
+        if not selected:
+            return []
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError as exc:
+            raise CorruptRun(run["file"]) from exc
+        points = []
+        try:
+            for page in selected:
+                data = self._pread_exact(
+                    fd, page["length"], page["offset"],
+                    f"{run['file']}:page@{page['offset']}", meter,
+                )
+                if sha256(data).hexdigest() != page["sha256"]:
+                    raise CorruptRun(f"{run['file']}:page@{page['offset']}")
+                page_points, first_key, last_key = self._parse_page_records(data)
+                if first_key != page["first_key"] or last_key != page["last_key"]:
+                    raise CorruptRun(f"{run['file']}:page@{page['offset']}:keys")
+                points.extend(page_points)
+        finally:
+            os.close(fd)
+        return points
+
+    def read_local(self, lo, hi):
+        """Read [lo, hi) with page-level verification for sealed runs.
+
+        Unsealed runs are validated in full exactly as :meth:`read` does.
+        For a sealed run the page directory is validated first and only the
+        pages whose closed key span intersects ``[lo, hi)`` are read and
+        checksummed.  A damaged directory or required page raises
+        :class:`CorruptRun`; older runs with the same key never provide a
+        fallback.  Point tombstones and every active range tombstone keep
+        participating in visibility resolution.
+        """
+        if not self._valid_endpoint(lo) or not self._valid_endpoint(hi):
+            raise ValueError("range endpoints must be strings of at most 128 UTF-8 bytes")
+        with self._locked():
+            runs = self._runs()
+            normalized = self._with_generations(runs)
+            state = []
+            for run in normalized:
+                catalog_path = self._seal_catalog_path(run["file"])
+                if run.get("sealed") is True or catalog_path.exists():
+                    catalog = self._load_seal_catalog(run)
+                    points = self._read_sealed_pages(run, catalog, lo, hi)
+                    # A sealed segment is a pure-point segment: its range
+                    # tombstones live in separate (never sealed) range runs.
+                    state.append({
+                        "run": run,
+                        "gen": run["gen"],
+                        "points": points,
+                        "ranges": [],
+                    })
+                else:
+                    points, ranges = self._load_segment(run)
+                    for deletion in ranges:
+                        if deletion["gen"] > run["gen"]:
+                            raise CorruptRun(run["file"])
+                    state.append({
+                        "run": run,
+                        "gen": run["gen"],
+                        "points": points,
+                        "ranges": ranges,
+                    })
+
+            ranges = [deletion for item in state for deletion in item["ranges"]]
+            winners = self._point_winners(state)
+            result = []
+            for key in sorted(winners):
+                if not lo <= key < hi:
+                    continue
+                generation, value, _winner_index = winners[key]
+                if value is not None and not self._covered(key, generation, ranges):
+                    result.append((key, value))
+            return result
+
+    def _atomic_seal_json(self, path, payload):
+        data = json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            prefix=SEAL_TEMP_PREFIX, dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            try:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+                os.replace(temporary, path)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        return len(data)
+
+    def _recover_repair_sessions(self):
+        """Complete batches whose commit phase was interrupted by a crash.
+
+        Journals are written atomically only after every candidate is staged
+        durably; the callback checkpoint happens before the journal exists,
+        so a kill at the callback leaves only an orphan staging file and the
+        untouched live segment (pre-repair state).
+        """
+        seal_dir = self._seal_dir()
+        if not seal_dir.is_dir():
+            return
+        for journal_path in sorted(seal_dir.glob(REPAIR_SESSION_PREFIX + "*.json")):
+            stage_path = None
+            try:
+                journal = json.loads(journal_path.read_bytes())
+                target_name = journal["file"]
+                stage_name = journal["stage"]
+                slots = journal["slots"]
+                if not self._valid_run_name(target_name) or type(slots) is not list:
+                    raise ValueError("invalid repair journal")
+                stage_path = seal_dir / stage_name
+                runs = self._runs()
+                run = next(
+                    (entry for entry in self._with_generations(runs)
+                     if entry["file"] == target_name),
+                    None,
+                )
+                if run is None:
+                    # The target was retired by compaction/reclaim: the
+                    # session belongs to page data that is no longer needed.
+                    journal_path.unlink(missing_ok=True)
+                    stage_path.unlink(missing_ok=True)
+                    continue
+                catalog = self._load_seal_catalog(run)
+                pages_by_offset = {page["offset"]: page for page in catalog["pages"]}
+                target = self.directory / target_name
+                if target.stat().st_size != run["bytes"]:
+                    raise CorruptRun(target_name)
+                stage_fd = os.open(stage_path, os.O_RDONLY)
+                try:
+                    target_fd = os.open(target, os.O_RDWR)
+                    try:
+                        for slot in slots:
+                            offset = slot["offset"]
+                            length = slot["length"]
+                            stage_offset = slot["stage_offset"]
+                            page = pages_by_offset[offset]
+                            payload = self._pread_exact(
+                                stage_fd, length, stage_offset, str(stage_path)
+                            )
+                            if (
+                                length != page["length"]
+                                or sha256(payload).hexdigest() != page["sha256"]
+                            ):
+                                raise CorruptRun(f"{target_name}:journal page {offset}")
+                            self._pwrite_all(target_fd, payload, offset)
+                        os.fsync(target_fd)
+                    finally:
+                        os.close(target_fd)
+                finally:
+                    os.close(stage_fd)
+                journal_path.unlink(missing_ok=True)
+                stage_path.unlink(missing_ok=True)
+            except CorruptRun:
+                raise
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise CorruptRun(f"repair journal {journal_path.name}") from exc
+
+    def repair_pages(self, file, replacements, checkpoint=None):
+        """Repair 1–4 sealed pages from their original archived bytes.
+
+        ``replacements`` maps page offsets (from :meth:`seal`) to the exact
+        original page ``bytes``.  Every candidate is validated against the
+        sealed directory (length and SHA-256) before any segment byte is
+        touched; the batch then becomes effective as one commit.  Returns
+        the number of submitted pages.  The run file name, manifest order
+        and stored checksums never change.
+        """
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError("checkpoint must be callable")
+        if not self._valid_run_name(file):
+            raise ValueError("repair_pages requires a valid active run file name")
+        if isinstance(replacements, (str, bytes)) or not isinstance(replacements, Mapping):
+            raise ValueError("replacements must be a mapping of page offsets to bytes")
+        try:
+            raw_items = list(replacements.items())
+        except TypeError as exc:
+            raise ValueError("replacements must be a mapping of page offsets to bytes") from exc
+        if not 1 <= len(raw_items) <= REPAIR_MAX_PAGES:
+            raise ValueError(
+                f"repair_pages accepts between 1 and {REPAIR_MAX_PAGES} page replacements"
+            )
+
+        requested = []
+        for offset, data in raw_items:
+            if type(offset) is not int or isinstance(offset, bool):
+                raise ValueError("page offsets must be integers")
+            if type(data) is not bytes:
+                raise ValueError("replacement page bytes must be bytes")
+            requested.append((offset, data))
+
+        with self._locked():
+            runs = self._runs()
+            normalized = self._with_generations(runs)
+            run = next(
+                (entry for entry in normalized if entry["file"] == file), None
+            )
+            if run is None:
+                raise ValueError(f"run file {file!r} is not an active segment")
+
+            # Directory integrity and binding are checked before anything.
+            catalog = self._load_seal_catalog(run)
+            pages_by_offset = {page["offset"]: page for page in catalog["pages"]}
+
+            # Validate the whole batch against sealed metadata first.
+            plan = []
+            candidate_bytes = 0
+            for offset, data in requested:
+                page = pages_by_offset.get(offset)
+                if page is None:
+                    raise ValueError(
+                        f"offset {offset!r} is not a sealed page boundary of {file}"
+                    )
+                if len(data) != page["length"]:
+                    raise CorruptRun(
+                        f"{file}:page@{offset}: replacement length does not match "
+                        "the sealed page length"
+                    )
+                if sha256(data).hexdigest() != page["sha256"]:
+                    raise CorruptRun(
+                        f"{file}:page@{offset}: replacement checksum does not match "
+                        "the sealed page checksum"
+                    )
+                plan.append((offset, page, data))
+                candidate_bytes += len(data)
+            plan.sort(key=lambda item: item[0])
+
+            target = self.directory / file
+            try:
+                target_size = target.stat().st_size
+            except FileNotFoundError as exc:
+                raise CorruptRun(file) from exc
+            except OSError as exc:
+                raise CorruptRun(file) from exc
+            if target_size != run["bytes"]:
+                raise CorruptRun(f"{file}: segment length has changed")
+
+            # Finish any interrupted earlier commit before starting a new one.
+            self._recover_repair_sessions()
+
+            meter = {"read": 0, "write": 0}
+            self.last_repair_io = meter
+            self.last_repair_candidate_bytes = candidate_bytes
+            session = uuid4().hex
+            seal_dir = self._seal_dir()
+            stage_path = seal_dir / f"{REPAIR_SESSION_PREFIX}{session}.stage"
+            journal_path = seal_dir / f"{REPAIR_SESSION_PREFIX}{session}.json"
+
+            # phase: "stage" -> target untouched, no journal yet;
+            #         "journaled" -> commit may be retried via recovery.
+            phase = "stage"
+            stage_fd = None
+            target_fd = None
+            try:
+                stage_fd = os.open(
+                    stage_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600
+                )
+                first_offset, _first_page, first_data = plan[0]
+                # The first candidate's bytes are actually persisted to the
+                # staging side file before the checkpoint fires.
+                self._pwrite_all(stage_fd, first_data, 0, meter)
+                os.fsync(stage_fd)
+
+                if checkpoint is not None:
+                    checkpoint("page_written")
+
+                # Remaining candidates are staged only after the callback.
+                stage_position = len(first_data)
+                slots = [{
+                    "offset": first_offset,
+                    "stage_offset": 0,
+                    "length": len(first_data),
+                }]
+                for offset, _page, data in plan[1:]:
+                    self._pwrite_all(stage_fd, data, stage_position, meter)
+                    slots.append({
+                        "offset": offset,
+                        "stage_offset": stage_position,
+                        "length": len(data),
+                    })
+                    stage_position += len(data)
+                os.fsync(stage_fd)
+                os.close(stage_fd)
+                stage_fd = None
+
+                self._atomic_seal_json(journal_path, {
+                    "version": SEAL_DIRECTORY_VERSION,
+                    "file": file,
+                    "segment_bytes": run["bytes"],
+                    "stage": stage_path.name,
+                    "slots": slots,
+                })
+                phase = "journaled"
+
+                # Whole-batch effect: write every validated page at its sealed
+                # offset in the original file, then durably commit.
+                target_fd = os.open(target, os.O_RDWR)
+                try:
+                    if os.fstat(target_fd).st_size != run["bytes"]:
+                        raise CorruptRun(f"{file}: segment length has changed")
+                    for offset, _page, data in plan:
+                        self._pwrite_all(target_fd, data, offset, meter)
+                    os.fsync(target_fd)
+                finally:
+                    os.close(target_fd)
+                    target_fd = None
+                phase = "done"
+            except BaseException:
+                if stage_fd is not None:
+                    try:
+                        os.close(stage_fd)
+                    except OSError:
+                        pass
+                if target_fd is not None:
+                    try:
+                        os.close(target_fd)
+                    except OSError:
+                        pass
+                if phase == "stage":
+                    # The live segment and catalog were never modified.
+                    stage_path.unlink(missing_ok=True)
+                    journal_path.unlink(missing_ok=True)
+                # phase == "journaled": keep journal+stage so the next
+                # repair (or recovery) completes the batch idempotently.
+                raise
+
+            # Commit complete: remove session artifacts (best effort; a
+            # leftover journal is completed idempotently by recovery and
+            # leftover staging is reclaimed).
+            for artifact in (journal_path, stage_path):
+                try:
+                    artifact.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return len(plan)
 
 
 class PartitionedStore:
