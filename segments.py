@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
@@ -14,6 +15,20 @@ MAX_ACTIVE_RUNS = 32
 MAX_RANGE_OPERATIONS = 64
 MAX_RANGE_FILE_BYTES = 64 * 1024
 COMPACTION_DISK_SLACK = 256 * 1024
+
+PARTITION_KEY_MAX_BYTES = 128
+MOVE_MAX_START_RUNS = 16
+MOVE_MAX_START_RANGE_TOMBSTONES = 32
+MOVE_MAX_CHANGES = 8
+MOVE_MAX_BATCH_KEYS = 32
+MOVE_MAX_VALUE_BYTES = 1024 * 1024
+MOVE_SWITCH_IO_BUDGET = 256 * 1024
+
+PARTITION_METADATA = "partition.json"
+ROOT_LOCK_FILE = "root.lock"
+MOVE_LOCK_FILE = "move.lock"
+MOVE_STATE_FILE = "move.json"
+MOVE_JOURNAL_FILE = "move-journal.jsonl"
 
 
 class CorruptRun(IOError):
@@ -276,7 +291,10 @@ class Store:
                 yield key, value
 
     def flush(self, changes):
-        """Append a batch mapping string keys to bytes or deletion markers (None)."""
+        """Append a batch mapping string keys to bytes or deletion markers (None).
+
+        Returns the published run entry, or None when the batch was empty.
+        """
         rows = tuple(changes.items())
         if any(type(key) is not str or (value is not None and type(value) is not bytes)
                for key, value in rows):
@@ -292,6 +310,7 @@ class Store:
                 except Exception:
                     (self.directory / run["file"]).unlink(missing_ok=True)
                     raise
+            return run
 
     def read(self, lo, hi):
         """Read [lo, hi) and validate every active run before returning results."""
@@ -339,6 +358,7 @@ class Store:
                 if entry is not None:
                     (self.directory / entry["file"]).unlink(missing_ok=True)
                 raise
+            return entry
 
     def compact_selected(self, files, budget):
         """Compact selected active files, subject to a JSON-line byte budget."""
@@ -535,3 +555,559 @@ class Store:
                     reclaimed += candidate.stat().st_size
                     candidate.unlink()
             return reclaimed
+
+
+class PartitionedStore:
+    """Two managed :class:`Store` shards (``root/left`` and ``root/right``)
+    routed by one atomically published boundary key.
+
+    Keys strictly smaller than ``boundary()`` live in the left store; every
+    other key lives in the right store.  ``move(new_split)`` advances the
+    boundary to the right while keeping normal requests available.
+    """
+
+    def __init__(self, root, split=None):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.partition_path = self.root / PARTITION_METADATA
+        # Constructing the stores also creates and initializes missing ones.
+        self.left = Store(self.root / "left")
+        self.right = Store(self.root / "right")
+        # Approximate migration-owned file byte count for the final switch
+        # phase (ready callback return -> move completion), exposed for
+        # instrumentation.  The protocol itself never rewrites large values
+        # in this phase: late runs are handed over at the file level.
+        self.last_move_switch_bytes = 0
+        self._switch_meter = None
+
+        if self.partition_path.exists():
+            boundary = self._read_boundary()
+            if split is not None:
+                if not self._valid_key(split):
+                    raise ValueError(
+                        "split must be a string of at most "
+                        f"{PARTITION_KEY_MAX_BYTES} UTF-8 bytes"
+                    )
+                if split != boundary:
+                    raise ValueError(
+                        "split does not match the published partition boundary"
+                    )
+            self.boundary_value = boundary
+            return
+
+        if split is None:
+            raise ValueError(
+                "PartitionedStore requires split on first open; "
+                "no published boundary exists under root"
+            )
+        if not self._valid_key(split):
+            raise ValueError(
+                "split must be a string of at most "
+                f"{PARTITION_KEY_MAX_BYTES} UTF-8 bytes"
+            )
+        with self._lock_file(ROOT_LOCK_FILE):
+            if self.partition_path.exists():
+                boundary = self._read_boundary()
+                if split != boundary:
+                    raise ValueError(
+                        "split does not match the published partition boundary"
+                    )
+            else:
+                self._atomic_json(self.partition_path, {"boundary": split})
+                boundary = split
+        self.boundary_value = boundary
+
+    # ------------------------------------------------------------------
+    # Metadata / locking helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _valid_key(key):
+        return type(key) is str and len(key.encode("utf-8")) <= PARTITION_KEY_MAX_BYTES
+
+    def _read_boundary(self):
+        try:
+            payload = json.loads(self.partition_path.read_bytes())
+            boundary = payload["boundary"]
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            raise CorruptRun(PARTITION_METADATA) from exc
+        if not self._valid_key(boundary):
+            raise CorruptRun(PARTITION_METADATA)
+        return boundary
+
+    @contextmanager
+    def _lock_file(self, name, nonblocking=False):
+        path = self.root / name
+        handle = path.open("ab")
+        try:
+            flags = fcntl.LOCK_EX
+            if nonblocking:
+                flags |= fcntl.LOCK_NB
+            try:
+                fcntl.flock(handle, flags)
+            except BlockingIOError as exc:
+                raise ValueError("another partition operation is in progress") from exc
+            yield handle
+        finally:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            finally:
+                handle.close()
+
+    @staticmethod
+    def _atomic_json(path, payload):
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                prefix=".part-stage-", dir=path.parent, delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        except Exception:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            raise
+        return len(data)
+
+    def _meter_read(self, count):
+        if self._switch_meter is not None:
+            self._switch_meter["read"] += count
+
+    def _meter_write(self, count):
+        if self._switch_meter is not None:
+            self._switch_meter["write"] += count
+
+    def boundary(self):
+        """Return the currently published boundary key."""
+        boundary = self._read_boundary()
+        self.boundary_value = boundary
+        return boundary
+
+    @staticmethod
+    def _side_for(key, boundary):
+        return "left" if key < boundary else "right"
+
+    def _store_for(self, side):
+        return self.left if side == "left" else self.right
+
+    # ------------------------------------------------------------------
+    # Public request path
+    # ------------------------------------------------------------------
+    def read(self, lo, hi):
+        """Read ordered [lo, hi) across the boundary.
+
+        Only the shards intersected by the interval are opened and validated,
+        using :meth:`Store.read` integrity checks.
+        """
+        if not Store._valid_endpoint(lo) or not Store._valid_endpoint(hi):
+            raise ValueError(
+                "range endpoints must be strings of at most "
+                f"{PARTITION_KEY_MAX_BYTES} UTF-8 bytes"
+            )
+        boundary = self.boundary()
+        result = []
+
+        left_hi = hi if hi < boundary else boundary
+        if lo < left_hi:
+            result.extend(self.left.read(lo, left_hi))
+
+        right_lo = lo if lo > boundary else boundary
+        if right_lo < hi:
+            result.extend(self.right.read(right_lo, hi))
+
+        return result
+
+    def flush(self, changes):
+        """Write one non-empty point batch to the single side it belongs to."""
+        rows = tuple(changes.items())
+        if not rows:
+            return None
+
+        for key, value in rows:
+            if type(key) is not str or not self._valid_key(key):
+                raise ValueError(
+                    "managed keys must be strings of at most "
+                    f"{PARTITION_KEY_MAX_BYTES} UTF-8 bytes"
+                )
+            if value is not None and type(value) is not bytes:
+                raise ValueError("flush values must be bytes or None")
+
+        # The root lock is the switch barrier: a batch either finishes before
+        # the move's final critical section (so its run is part of the switch
+        # result) or observes the newly published boundary.
+        with self._lock_file(ROOT_LOCK_FILE):
+            boundary = self._read_boundary()
+            sides = {self._side_for(key, boundary) for key, _ in rows}
+            if len(sides) > 1:
+                raise ValueError(
+                    "a non-empty batch must have all keys on one side of the boundary"
+                )
+            side = next(iter(sides))
+
+            active, state = self._migration_active()
+            if active:
+                self._check_change_scope(rows, state)
+
+            entry = self._store_for(side).flush(dict(rows))
+
+            if active:
+                self._record_change("flush", side, entry, keys=[key for key, _ in rows],
+                                    lo=None, hi=None, state=state)
+            return entry
+
+    def delete_range(self, lo, hi):
+        """Append a range tombstone covering an interval on one side only."""
+        if not Store._valid_endpoint(lo) or not Store._valid_endpoint(hi) or not lo < hi:
+            raise ValueError(
+                "expected lo < hi, both strings of at most "
+                f"{PARTITION_KEY_MAX_BYTES} UTF-8 bytes"
+            )
+
+        with self._lock_file(ROOT_LOCK_FILE):
+            boundary = self._read_boundary()
+            # [lo, hi) is entirely in the left domain when hi <= boundary
+            # (every key is then < boundary), and entirely in the right domain
+            # when lo >= boundary.
+            left_side = hi <= boundary
+            right_side = lo >= boundary
+            if not left_side and not right_side:
+                raise ValueError(
+                    "delete_range interval must lie entirely on one side of the boundary"
+                )
+            side = "left" if left_side else "right"
+
+            active, state = self._migration_active()
+            if active and state.get("changes", 0) >= MOVE_MAX_CHANGES:
+                raise ValueError(
+                    f"migration scope exceeded: at most {MOVE_MAX_CHANGES} "
+                    "successful changes during a move"
+                )
+
+            entry = self._store_for(side).delete_range(lo, hi)
+
+            if active:
+                self._record_change("range", side, entry, keys=None, lo=lo, hi=hi,
+                                    state=state)
+            return entry
+
+    # ------------------------------------------------------------------
+    # Migration bookkeeping shared with concurrent requests
+    # ------------------------------------------------------------------
+    def _migration_active(self):
+        """Return ``(active, state)`` for a migration holding ``move.lock``."""
+        probe = (self.root / MOVE_LOCK_FILE).open("ab")
+        try:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                state = self._read_move_state()
+                if state is None:
+                    # Lock held but bookkeeping not (yet / no longer) present:
+                    # the migration is starting or has just published.
+                    return False, None
+                return True, state
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            return False, None
+        finally:
+            probe.close()
+
+    def _read_move_state(self):
+        path = self.root / MOVE_STATE_FILE
+        try:
+            payload = json.loads(path.read_bytes())
+        except (OSError, TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict) or type(payload.get("changes")) is not int:
+            return None
+        return payload
+
+    @staticmethod
+    def _check_change_scope(rows, state):
+        if len(rows) > MOVE_MAX_BATCH_KEYS:
+            raise ValueError(
+                f"migration scope exceeded: a batch has at most "
+                f"{MOVE_MAX_BATCH_KEYS} keys"
+            )
+        for _key, value in rows:
+            if value is not None and len(value) > MOVE_MAX_VALUE_BYTES:
+                raise ValueError(
+                    f"migration scope exceeded: values are at most "
+                    f"{MOVE_MAX_VALUE_BYTES} bytes"
+                )
+        if state.get("changes", 0) >= MOVE_MAX_CHANGES:
+            raise ValueError(
+                f"migration scope exceeded: at most {MOVE_MAX_CHANGES} "
+                "successful changes during a move"
+            )
+
+    def _record_change(self, kind, side, entry, keys, lo, hi, state):
+        changes = state.get("changes", 0) + 1
+        self._atomic_json(
+            self.root / MOVE_STATE_FILE,
+            {"old": state.get("old"), "new": state.get("new"), "changes": changes},
+        )
+        record = {
+            "kind": kind,
+            "side": side,
+            "file": entry["file"] if entry is not None else None,
+            "changes": changes,
+        }
+        if keys is not None:
+            record["keys"] = list(keys)
+        if lo is not None:
+            record["lo"] = lo
+            record["hi"] = hi
+        line = json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n"
+        with (self.root / MOVE_JOURNAL_FILE).open("ab") as journal:
+            journal.write(line)
+            journal.flush()
+            os.fsync(journal.fileno())
+
+    def _read_move_journal(self):
+        path = self.root / MOVE_JOURNAL_FILE
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return []
+        self._meter_read(len(data))
+        records = []
+        for line in data.splitlines():
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                records.append(record)
+        return records
+
+    def _discard_move_bookkeeping(self):
+        for name in (MOVE_STATE_FILE, MOVE_JOURNAL_FILE):
+            try:
+                (self.root / name).unlink()
+            except FileNotFoundError:
+                pass
+
+    # ------------------------------------------------------------------
+    # Migration
+    # ------------------------------------------------------------------
+    def move(self, new_split, checkpoint=None):
+        """Advance the boundary strictly right to ``new_split``.
+
+        Returns the new boundary.  ``checkpoint``, when given, is called once
+        with ``"copying"`` after the start point is fixed and before the
+        receiver draft is complete, and once with ``"ready"`` after the draft
+        is durable and before the switch.  A raising callback aborts the
+        switch and propagates the exception.
+        """
+        if checkpoint is not None and not callable(checkpoint):
+            raise TypeError("checkpoint must be callable")
+        if not self._valid_key(new_split):
+            raise ValueError(
+                "new_split must be a string of at most "
+                f"{PARTITION_KEY_MAX_BYTES} UTF-8 bytes"
+            )
+        old = self.boundary()
+        if new_split <= old:
+            raise ValueError("move requires new_split strictly to the right of the boundary")
+
+        move_handle = (self.root / MOVE_LOCK_FILE).open("ab")
+        try:
+            try:
+                fcntl.flock(move_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("another migration is already in progress") from exc
+
+            # Bookkeeping exists for the whole migration window so concurrent
+            # requests can enforce the change scope and journal their runs.
+            self._atomic_json(
+                self.root / MOVE_STATE_FILE,
+                {"old": old, "new": new_split, "changes": 0},
+            )
+            (self.root / MOVE_JOURNAL_FILE).write_bytes(b"")
+
+            try:
+                self._validate_starting_scope()
+                self._fire_checkpoint(checkpoint, "copying")
+                draft_right_names = self._build_prefix_draft(old, new_split)
+                self._fire_checkpoint(checkpoint, "ready")
+                switch_bytes = self._switch_to(new_split, old, draft_right_names)
+            except BaseException:
+                self._discard_move_bookkeeping()
+                raise
+
+            self.last_move_switch_bytes = switch_bytes
+            self.boundary_value = new_split
+            return new_split
+        finally:
+            try:
+                fcntl.flock(move_handle, fcntl.LOCK_UN)
+            finally:
+                move_handle.close()
+
+    @staticmethod
+    def _fire_checkpoint(checkpoint, stage):
+        if checkpoint is not None:
+            checkpoint(stage)
+
+    def _validate_starting_scope(self):
+        """Validate every starting active segment of both shards."""
+        total_runs = 0
+        total_ranges = 0
+        for store in (self.left, self.right):
+            runs = store._runs()
+            state = store._load_state(runs)  # raises CorruptRun on any damage
+            total_runs += len(state)
+            total_ranges += sum(len(item["ranges"]) for item in state)
+        if total_runs > MOVE_MAX_START_RUNS:
+            raise ValueError(
+                f"migration scope exceeded: {total_runs} starting active segments "
+                f"(limit {MOVE_MAX_START_RUNS}) across both shards"
+            )
+        if total_ranges > MOVE_MAX_START_RANGE_TOMBSTONES:
+            raise ValueError(
+                f"migration scope exceeded: {total_ranges} starting range "
+                f"tombstones (limit {MOVE_MAX_START_RANGE_TOMBSTONES})"
+            )
+
+    def _build_prefix_draft(self, old, new):
+        """Materialize the resolved live values of right's ``[old, new)``
+        prefix as one appended left segment.
+
+        Returns the names of the right active runs in the snapshot, which is
+        the draft synchronization point.  All large-value copying happens
+        here, before the ``ready`` checkpoint and outside the tight switch
+        byte window.
+        """
+        with self.right._locked():
+            runs = self.right._runs()
+            state = self.right._load_state(runs)
+            snapshot_names = {run["file"] for run in runs}
+            ranges = [deletion for item in state for deletion in item["ranges"]]
+            winners = Store._point_winners(state)
+            prefix_rows = {}
+            for key in sorted(winners):
+                if not old <= key < new:
+                    continue
+                generation, value, _owner = winners[key]
+                if value is not None and not Store._covered(key, generation, ranges):
+                    prefix_rows[key] = value
+
+        if prefix_rows:
+            # A normal point batch: sorted immutable segment, fresh left
+            # generation, manifest atomically published under the left lock.
+            self.left.flush(prefix_rows)
+        return snapshot_names
+
+    def _switch_to(self, new, old, draft_right_names):
+        """Reconcile post-draft right changes and publish the new boundary.
+
+        Runs entirely under the root barrier lock so no old-boundary write can
+        commit between the delta scan and the boundary publication.
+        """
+        meter = {"read": 0, "write": 0}
+        self._switch_meter = meter
+        try:
+            with self._lock_file(ROOT_LOCK_FILE):
+                with self.right._locked():
+                    runs_now = self.right._runs()
+                delta_runs = [
+                    run for run in runs_now if run["file"] not in draft_right_names
+                ]
+                journal = self._read_move_journal()
+                journal_by_file = {
+                    record.get("file"): record
+                    for record in journal
+                    if record.get("file")
+                }
+
+                for entry in delta_runs:
+                    record = journal_by_file.get(entry["file"])
+                    if record is not None and record.get("kind") == "flush":
+                        self._handoff_point_run(
+                            entry, record.get("keys") or [], new, meter
+                        )
+                    elif record is not None and record.get("kind") == "range":
+                        self._transfer_range(
+                            record["lo"], record["hi"], old, new, meter
+                        )
+                    else:
+                        self._reconcile_unknown_run(entry, old, new, meter)
+
+                # Atomic boundary publication is the linearization point:
+                # reopeners see either the complete old boundary or this one.
+                written = self._atomic_json(
+                    self.partition_path, {"boundary": new}
+                )
+                meter["write"] += written
+                self._discard_move_bookkeeping()
+
+            return meter["read"] + meter["write"]
+        finally:
+            self._switch_meter = None
+
+    def _append_manifest_entry(self, store, entry):
+        """Append an existing run entry to a store manifest with a fresh gen."""
+        with store._locked():
+            runs = store._runs()
+            normalized = store._with_generations(runs)
+            entry["gen"] = normalized[-1]["gen"] + 1 if normalized else 1
+            new_runs = normalized + [entry]
+            payload = json.dumps(new_runs, separators=(",", ":")).encode("utf-8")
+            store._publish(new_runs)
+            return len(payload)
+
+    def _handoff_point_run(self, entry, keys, new, meter):
+        """Make a post-draft right point run readable from the left store.
+
+        The immutable run file is handed over at the filesystem level
+        (hardlink, zero value bytes); records at or beyond the new boundary
+        are right-tail records and are shadowed in the left store with tiny
+        point tombstones so ``Store(root/left)`` never exposes tail values.
+        """
+        source = self.right.directory / entry["file"]
+        destination = self.left.directory / entry["file"]
+        if not destination.exists():
+            try:
+                os.link(source, destination)
+            except OSError:
+                shutil.copyfile(source, destination)
+                size = entry.get("bytes", 0)
+                meter["read"] += size
+                meter["write"] += size
+
+        handed = dict(entry)
+        meter["write"] += self._append_manifest_entry(self.left, handed)
+
+        tail_keys = [key for key in keys if type(key) is str and key >= new]
+        if tail_keys:
+            tombstone_entry = self.left.flush({key: None for key in tail_keys})
+            if tombstone_entry is not None:
+                meter["write"] += tombstone_entry["bytes"]
+
+    def _transfer_range(self, lo, hi, old, new, meter):
+        """Establish a late right range tombstone's prefix effect in left."""
+        intersection_lo = lo if lo > old else old
+        intersection_hi = hi if hi < new else new
+        if intersection_lo < intersection_hi:
+            entry = self.left.delete_range(intersection_lo, intersection_hi)
+            if entry is not None:
+                meter["write"] += entry["bytes"]
+
+    def _reconcile_unknown_run(self, entry, old, new, meter):
+        """Fallback for runs not recorded in the move journal (e.g. raw Store
+        writes by another process): inspect the run and transfer its effects.
+        """
+        points, ranges = self.right._load_segment(entry)
+        meter["read"] += entry.get("bytes", 0)
+        self._handoff_point_run(
+            entry, [key for key, _value in points], new, meter
+        )
+        for deletion in ranges:
+            self._transfer_range(
+                deletion["lo"], deletion["hi"], old, new, meter
+            )
